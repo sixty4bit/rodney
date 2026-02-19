@@ -296,6 +296,22 @@ func init() {
 	}
 }
 
+// setModernUserAgent overrides go-rod's hardcoded Chrome/114 user agent.
+// go-rod's default device (LaptopWithMDPIScreen) sets UA to Chrome/114 via
+// DevTools Protocol, causing modern web apps (Rails 8 allow_browser :modern)
+// to reject the connection. We query the browser's real version and build
+// a correct UA string.
+func setModernUserAgent(page *rod.Page) {
+	// Get real browser version via DevTools Protocol
+	result, err := proto.BrowserGetVersion{}.Call(page)
+	if err == nil && result.Product != "" {
+		// result.Product is like "Chrome/145.0.7632.77" or "HeadlessChrome/145.0.7632.77"
+		product := strings.Replace(result.Product, "HeadlessChrome", "Chrome", 1)
+		ua := fmt.Sprintf("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) %s Safari/537.36", product)
+		proto.NetworkSetUserAgentOverride{UserAgent: ua}.Call(page)
+	}
+}
+
 // withPage loads state, connects, and returns the active page.
 // Caller should NOT close the browser (we just disconnect).
 func withPage() (*State, *rod.Browser, *rod.Page) {
@@ -311,12 +327,38 @@ func withPage() (*State, *rod.Browser, *rod.Page) {
 	if err != nil {
 		fatal("%v", err)
 	}
+	// Override go-rod's hardcoded Chrome/114 UA on every command
+	setModernUserAgent(page)
 	// Apply default timeout so element queries don't hang forever
 	page = page.Timeout(defaultTimeout)
 	return s, browser, page
 }
 
 // --- Commands ---
+
+// findSystemChrome looks for a modern Chrome/Chromium binary on the system.
+// Returns the path if found, empty string otherwise.
+func findSystemChrome() string {
+	candidates := []string{
+		"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+		"/Applications/Chromium.app/Contents/MacOS/Chromium",
+		"/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+	}
+
+	// Also check PATH-based binaries (Linux, etc.)
+	for _, name := range []string{"google-chrome", "google-chrome-stable", "chromium-browser", "chromium"} {
+		if p, err := exec.LookPath(name); err == nil {
+			candidates = append(candidates, p)
+		}
+	}
+
+	for _, path := range candidates {
+		if _, err := os.Stat(path); err == nil {
+			return path
+		}
+	}
+	return ""
+}
 
 func cmdStart(args []string) {
 	ignoreCertErrors := false
@@ -355,17 +397,25 @@ func cmdStart(args []string) {
 		Set("disable-gpu").
 		Set("single-process"). // Required for screenshots in gVisor/container environments
 		Leakless(false).        // Keep Chrome alive after CLI exits
-		UserDataDir(dataDir).
-		Headless(headless)
+		UserDataDir(dataDir)
+
+	if headless {
+		l = l.Headless(true)
+	}
+
+	// Use system Chrome/Chromium if available (the bundled Chromium from
+	// go-rod is Chrome 114, which is rejected by Rails 8 allow_browser :modern
+	// and other modern web apps). ROD_CHROME_BIN overrides everything.
+	if bin := os.Getenv("ROD_CHROME_BIN"); bin != "" {
+		l = l.Bin(bin)
+	} else if systemChrome := findSystemChrome(); systemChrome != "" {
+		l = l.Bin(systemChrome)
+	}
 
 	// When in non-headless mode, make sure that we show the startup window immediately
 	// (instead of showing a window only after calling "rodney open")
 	if !headless {
 		l = l.Delete("no-startup-window")
-	}
-
-	if bin := os.Getenv("ROD_CHROME_BIN"); bin != "" {
-		l = l.Bin(bin)
 	}
 
 	// Detect authenticated proxy and launch helper if needed
@@ -561,6 +611,10 @@ func cmdOpen(args []string) {
 			fatal("navigation failed: %v", err)
 		}
 	}
+	// Override go-rod's hardcoded Chrome/114 UA with real browser version,
+	// then reload so the server sees the correct UA.
+	setModernUserAgent(page)
+	page.MustReload()
 	page.MustWaitLoad()
 	info, _ := page.Info()
 	if info != nil {
@@ -1275,7 +1329,7 @@ func cmdNewPage(args []string) {
 		page = browser.MustPage(url)
 		page.MustWaitLoad()
 	} else {
-		page = browser.MustPage("")
+		page = browser.MustPage("about:blank")
 	}
 
 	// Switch active to the new page
